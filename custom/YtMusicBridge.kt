@@ -1434,7 +1434,12 @@ object YtMusicBridge {
 
 object Account {
     private const val YTM = "https://music.youtube.com"
-    private const val CLIENT_VERSION = "1.20251020.01.00"
+    private const val FALLBACK_CLIENT_VERSION = "1.20261118.01.00"
+    @Volatile private var liveVersion: String? = null
+    @Volatile private var visitorData: String? = null
+    @Volatile private var configAt = 0L
+    @Volatile private var webRefreshAt = 0L
+    private val CLIENT_VERSION: String get() = liveVersion ?: FALLBACK_CLIENT_VERSION
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     const val LOGIN_URL =
@@ -1447,7 +1452,153 @@ object Account {
 
     private fun prefs() = context?.getSharedPreferences("yt_account", Context.MODE_PRIVATE)
 
-    fun cookies(): String? = prefs()?.getString("cookies", null)?.takeIf { it.contains("SAPISID=") }
+    fun cookies(): String? {
+        val saved = prefs()?.getString("cookies", null)?.takeIf { it.contains("SAPISID=") } ?: return null
+        // Google rotates session cookies; the WebView's jar has the newest ones.
+        val live = try {
+            CookieManager.getInstance().getCookie(YTM)
+        } catch (_: Throwable) {
+            null
+        }
+        if (live == null || !live.contains("SAPISID=")) return saved
+        val merged = mergeCookies(saved, live)
+        if (merged != saved) saveCookies(merged)
+        return merged
+    }
+
+    private fun parseCookies(c: String): LinkedHashMap<String, String> {
+        val m = LinkedHashMap<String, String>()
+        for (part in c.split(";")) {
+            val i = part.indexOf('=')
+            if (i <= 0) continue
+            m[part.substring(0, i).trim()] = part.substring(i + 1).trim()
+        }
+        return m
+    }
+
+    private fun mergeCookies(old: String, newer: String): String {
+        val m = parseCookies(old)
+        m.putAll(parseCookies(newer))
+        return m.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    /** Keeps cookies YouTube hands back (Set-Cookie) so the session stays fresh. */
+    private fun absorbSetCookies(conn: HttpURLConnection) {
+        val saved = prefs()?.getString("cookies", null) ?: return
+        val headers = conn.headerFields?.entries?.filter { it.key.equals("Set-Cookie", true) }?.flatMap { it.value } ?: return
+        if (headers.isEmpty()) return
+        val fresh = headers.mapNotNull { h ->
+            val kv = h.substringBefore(';')
+            val i = kv.indexOf('=')
+            if (i <= 0) null else kv.substring(0, i).trim() to kv.substring(i + 1).trim()
+        }.filter { it.second.isNotEmpty() && it.second != "EXPIRED" && it.second != "deleted" }
+        if (fresh.isEmpty()) return
+        val m = parseCookies(saved)
+        for ((k, v) in fresh) m[k] = v
+        saveCookies(m.entries.joinToString("; ") { "${it.key}=${it.value}" })
+        try {
+            val cm = CookieManager.getInstance()
+            for ((k, v) in fresh) cm.setCookie(YTM, "$k=$v; Domain=.youtube.com; Path=/; Secure")
+            cm.flush()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Reads the current web client version and visitor id from the YouTube Music page,
+     * the same way the website boots. Old hard-coded versions eventually get rejected.
+     */
+    private fun refreshConfig(force: Boolean = false) {
+        if (!force && liveVersion != null && System.currentTimeMillis() - configAt < 6 * 3600_000L) return
+        val conn = URL("$YTM/").openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 20_000
+            conn.setRequestProperty("User-Agent", DESKTOP_UA)
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            cookies()?.let { conn.setRequestProperty("Cookie", it) }
+            if (conn.responseCode !in 200..299) return
+            absorbSetCookies(conn)
+            val html = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            Regex("\"INNERTUBE_CLIENT_VERSION\"\\s*:\\s*\"([0-9.]+)\"").find(html)?.groupValues?.get(1)?.let { liveVersion = it }
+            Regex("\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)?.let { visitorData = it }
+            configAt = System.currentTimeMillis()
+        } catch (_: Throwable) {
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * Opens YouTube Music in an invisible WebView so Google's own page script can
+     * rotate the sign-in cookies, exactly like a browser tab would. Waits up to 20s.
+     */
+    fun refreshSessionInBackground(wait: Boolean) {
+        val ctx = context ?: return
+        if (prefs()?.getString("cookies", null) == null) return
+        if (System.currentTimeMillis() - webRefreshAt < 10 * 60_000L) return
+        webRefreshAt = System.currentTimeMillis()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                val w = WebView(ctx)
+                cm.setAcceptThirdPartyCookies(w, true)
+                w.settings.javaScriptEnabled = true
+                w.settings.domStorageEnabled = true
+                w.settings.userAgentString = DESKTOP_UA
+                var finished = false
+                fun done() {
+                    if (finished) return
+                    finished = true
+                    try {
+                        val c = cm.getCookie(YTM)
+                        if (c != null && c.contains("SAPISID=")) {
+                            cm.flush()
+                            saveCookies(mergeCookies(prefs()?.getString("cookies", null) ?: c, c))
+                        }
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        w.stopLoading()
+                        w.destroy()
+                    } catch (_: Throwable) {
+                    }
+                    latch.countDown()
+                }
+                w.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        // Give the page script a few seconds to run its cookie refresh.
+                        Handler(Looper.getMainLooper()).postDelayed({ done() }, 6_000)
+                    }
+                }
+                Handler(Looper.getMainLooper()).postDelayed({ done() }, 20_000)
+                w.loadUrl("$YTM/")
+            } catch (_: Throwable) {
+                latch.countDown()
+            }
+        }
+        if (wait && Looper.myLooper() != Looper.getMainLooper()) {
+            try {
+                latch.await(22, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** True when YouTube answered as if nobody is signed in. */
+    private fun loggedOut(r: JSONObject): Boolean {
+        val params = r.optJSONObject("responseContext")?.optJSONArray("serviceTrackingParams") ?: return false
+        for (i in 0 until params.length()) {
+            val ps = params.optJSONObject(i)?.optJSONArray("params") ?: continue
+            for (j in 0 until ps.length()) {
+                val o = ps.optJSONObject(j) ?: continue
+                if (o.optString("key") == "logged_in") return o.optString("value") == "0"
+            }
+        }
+        return false
+    }
 
     fun saveCookies(c: String) {
         prefs()?.edit()?.putString("cookies", c)?.apply()
@@ -1475,10 +1626,17 @@ object Account {
             ?: Regex("(?:^|;\\s*)__Secure-3PAPISID=([^;]+)").find(cookies)?.groupValues?.get(1)
             ?: return null
         val ts = System.currentTimeMillis() / 1000
-        val digest = MessageDigest.getInstance("SHA-1")
-            .digest("$ts $sapisid $origin".toByteArray())
+        fun h(v: String) = MessageDigest.getInstance("SHA-1")
+            .digest("$ts $v $origin".toByteArray())
             .joinToString("") { "%02x".format(it) }
-        return "SAPISIDHASH ${ts}_$digest"
+        val p1 = Regex("(?:^|;\\s*)__Secure-1PAPISID=([^;]+)").find(cookies)?.groupValues?.get(1)
+        val p3 = Regex("(?:^|;\\s*)__Secure-3PAPISID=([^;]+)").find(cookies)?.groupValues?.get(1)
+        // Browsers now send all three; newer endpoints check the 1P/3P ones.
+        return buildString {
+            append("SAPISIDHASH ${ts}_${h(sapisid)}")
+            if (p1 != null) append(" SAPISID1PHASH ${ts}_${h(p1)}")
+            if (p3 != null) append(" SAPISID3PHASH ${ts}_${h(p3)}")
+        }
     }
 
     /** Signed-in /player request for one InnerTube client (see resolveWithAccount). */
@@ -1526,12 +1684,36 @@ object Account {
     }
 
     private fun call(endpoint: String, body: JSONObject, auth: Boolean): JSONObject {
+        refreshConfig()
+        try {
+            val r = callOnce(endpoint, JSONObject(body.toString()), auth)
+            if (auth && loggedOut(r)) throw AuthExpired()
+            return r
+        } catch (e: Throwable) {
+            val authProblem = e is AuthExpired || (auth && e.message?.contains("HTTP 40") == true)
+            val clientProblem = e.message?.contains("HTTP 400") == true
+            if (!authProblem && !clientProblem) throw e
+            // Fresh page config, fresh cookies, then one more try.
+            refreshConfig(force = true)
+            if (auth) refreshSessionInBackground(wait = true)
+            val r = callOnce(endpoint, JSONObject(body.toString()), auth)
+            if (auth && loggedOut(r)) {
+                throw IOException("Your YouTube Music sign-in expired. Sign out and sign in again in Settings.")
+            }
+            return r
+        }
+    }
+
+    private class AuthExpired : IOException("signed out")
+
+    private fun callOnce(endpoint: String, body: JSONObject, auth: Boolean): JSONObject {
         val locale = Locale.getDefault()
         val client = JSONObject()
             .put("clientName", "WEB_REMIX")
             .put("clientVersion", CLIENT_VERSION)
             .put("hl", locale.language.ifEmpty { "en" })
             .put("gl", locale.country.takeIf { it.length == 2 } ?: "US")
+        visitorData?.let { client.put("visitorData", it) }
         body.put("context", JSONObject().put("client", client).put("user", JSONObject()))
 
         val conn = URL("$YTM/youtubei/v1/$endpoint?prettyPrint=false").openConnection() as HttpURLConnection
@@ -1547,6 +1729,7 @@ object Account {
             conn.setRequestProperty("Referer", "$YTM/")
             conn.setRequestProperty("X-YouTube-Client-Name", "67")
             conn.setRequestProperty("X-YouTube-Client-Version", CLIENT_VERSION)
+            visitorData?.let { conn.setRequestProperty("X-Goog-Visitor-Id", it) }
             if (auth) {
                 val c = cookies() ?: throw IOException("Not signed in to YouTube Music")
                 conn.setRequestProperty("Cookie", c)
@@ -1555,6 +1738,7 @@ object Account {
             }
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = conn.responseCode
+            if (auth) absorbSetCookies(conn)
             val raw = (if (code >= 400) conn.errorStream else conn.inputStream)
             val text = raw?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
             if (code !in 200..299) {
@@ -1720,6 +1904,7 @@ object Account {
 
     fun status(): Map<String, Any?> {
         if (cookies() == null) return mapOf("signedIn" to false)
+        refreshSessionInBackground(wait = false)
         var name: String? = null
         var photo: String? = null
         try {
@@ -1962,8 +2147,17 @@ object Account {
     }
 
     fun homeFeed(): Map<String, Any?> {
-        val auth = cookies() != null
-        val first = call("browse", JSONObject().put("browseId", "FEmusic_home"), auth = auth)
+        var auth = cookies() != null
+        var authError: String? = null
+        val first = try {
+            call("browse", JSONObject().put("browseId", "FEmusic_home"), auth = auth)
+        } catch (e: Throwable) {
+            if (!auth) throw e
+            // Still show music while the account is sorted out.
+            authError = e.message
+            auth = false
+            call("browse", JSONObject().put("browseId", "FEmusic_home"), auth = false)
+        }
         val shelves = ArrayList<Map<String, Any?>>(parseShelves(first))
         var token = all(first, "sectionListRenderer").firstOrNull()?.let { continuationToken(it) }
         var pages = 0
@@ -1973,7 +2167,7 @@ object Account {
             shelves.addAll(parseShelves(next))
             token = continuationToken(next)
         }
-        return mapOf("signedIn" to auth, "shelves" to shelves)
+        return mapOf("signedIn" to auth, "shelves" to shelves, "authError" to authError)
     }
 
     fun libraryAlbums(): List<Map<String, Any?>> {

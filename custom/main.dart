@@ -3333,8 +3333,12 @@ class YouTubeMusic {
     }
   }
 
+  /// Set when the signed-in feed failed and the signed-out one was shown instead.
+  static final ValueNotifier<String?> homeAuthError = ValueNotifier<String?>(null);
+
   static Future<List<YtShelf>> homeFeed({bool refresh = false}) async {
     final m = _map(await _ytChannel.invokeMethod('ytHomeFeed'));
+    homeAuthError.value = (m['authError'] as String?)?.trim().isEmpty ?? true ? null : m['authError'] as String;
     final raw = (m['shelves'] as List?) ?? const [];
     try {
       prefs?.setString('yt_home', jsonEncode(raw));
@@ -30901,7 +30905,7 @@ class _ClockPainter extends CustomPainter {
 // When you publish a release: bump kAppVersion here to the SAME number as the
 // release tag (tag v2.2.0  ->  kAppVersion '2.2.0').
 
-const String kAppVersion = '3.9.0';
+const String kAppVersion = '3.9.1';
 /// "Support my project" card at the very top of Settings.
 class SupportCard extends StatefulWidget {
   const SupportCard({super.key});

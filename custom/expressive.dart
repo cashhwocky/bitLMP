@@ -1863,6 +1863,7 @@ class _XpHomePageState extends State<XpHomePage> {
       future: _feed,
       initialData: YouTubeMusic.cachedHomeFeed(),
       builder: (context, snap) {
+            if (snap.hasError) xpLastFeedError = xpErrorText(snap.error);
         final shelves = snap.data ?? const <YtShelf>[];
         if (shelves.isEmpty) {
           if (snap.connectionState == ConnectionState.waiting) {
@@ -1871,7 +1872,9 @@ class _XpHomePageState extends State<XpHomePage> {
           return _XpEmpty(
             icon: Icons.cloud_off_rounded,
             title: ytAccount.value.signedIn ? "Couldn't load your feed" : 'Sign in to YouTube Music',
-            sub: ytAccount.value.signedIn ? 'Pull down to try again.' : 'Get your mixes, likes and playlists here.',
+            sub: ytAccount.value.signedIn
+                ? 'Pull down to try again.${xpLastFeedError == null ? '' : '\n\n$xpLastFeedError'}'
+                : 'Get your mixes, likes and playlists here.',
             action: ytAccount.value.signedIn ? null : ('Sign in', () => showYtAccountSheet(context)),
           );
         }
@@ -7263,6 +7266,7 @@ class _PmHomePageState extends State<PmHomePage> {
                 future: yt ? _feed : null,
                 initialData: yt ? YouTubeMusic.cachedHomeFeed() : null,
                 builder: (context, snap) {
+            if (snap.hasError) xpLastFeedError = xpErrorText(snap.error);
                   final shelves = snap.data ?? const <YtShelf>[];
                   return ListView(
                     padding: EdgeInsets.only(top: 4, bottom: xpBottomPad(context)),
@@ -7419,7 +7423,7 @@ class _PmHomePageState extends State<PmHomePage> {
     return out;
   }
 
-  List<Widget> _ytShelves(BuildContext context, List<YtShelf> shelves, bool waiting) {
+  List<Widget> _ytShelves(BuildContext context, List<YtShelf> shelves, bool waiting, [Object? error]) {
     if (shelves.isEmpty) {
       return [
         if (waiting)
@@ -7428,7 +7432,9 @@ class _PmHomePageState extends State<PmHomePage> {
           _XpEmpty(
             icon: Icons.cloud_off_rounded,
             title: ytAccount.value.signedIn ? "Couldn't load your feed" : 'Sign in to YouTube Music',
-            sub: ytAccount.value.signedIn ? 'Pull down to try again.' : 'Get your mixes, likes and playlists here.',
+            sub: ytAccount.value.signedIn
+                ? 'Pull down to try again.${xpLastFeedError == null ? '' : '\n\n$xpLastFeedError'}'
+                : 'Get your mixes, likes and playlists here.',
             action: ytAccount.value.signedIn ? null : ('Sign in', () => showYtAccountSheet(context)),
           ),
       ];
@@ -8604,6 +8610,7 @@ class _SpHomePageState extends State<SpHomePage> {
           future: yt ? _feed : null,
           initialData: yt ? YouTubeMusic.cachedHomeFeed() : null,
           builder: (context, snap) {
+            if (snap.hasError) xpLastFeedError = xpErrorText(snap.error);
             final shelves = snap.data ?? const <YtShelf>[];
             final top = MediaQuery.of(context).padding.top;
             return Stack(children: [
@@ -8664,6 +8671,7 @@ class _SpHomePageState extends State<SpHomePage> {
                       ),
                     ),
                     const SizedBox(height: 16),
+                    if (yt) spAccountBanner(context),
                     _quickGrid(context, yt, shelves),
                     if (yt) ..._yt(context, shelves, snap.connectionState == ConnectionState.waiting) else ..._local(context),
                   ],
@@ -8785,7 +8793,9 @@ class _SpHomePageState extends State<SpHomePage> {
           _XpEmpty(
             icon: Icons.cloud_off_rounded,
             title: ytAccount.value.signedIn ? "Couldn't load your feed" : 'Sign in to YouTube Music',
-            sub: ytAccount.value.signedIn ? 'Pull down to try again.' : 'Get your mixes, likes and playlists here.',
+            sub: ytAccount.value.signedIn
+                ? 'Pull down to try again.${xpLastFeedError == null ? '' : '\n\n$xpLastFeedError'}'
+                : 'Get your mixes, likes and playlists here.',
             action: ytAccount.value.signedIn ? null : ('Sign in', () => showYtAccountSheet(context)),
           ),
       ];
@@ -9531,3 +9541,44 @@ class _SpSeekState extends State<_SpSeek> {
     );
   }
 }
+
+
+/// Last home feed error text, shown under "Couldn't load your feed".
+String? xpLastFeedError;
+
+String xpErrorText(Object? e) {
+  var s = e is PlatformException ? (e.message ?? e.code) : '$e';
+  s = s.replaceFirst('Exception: ', '').replaceFirst('IOException: ', '');
+  return s.length > 220 ? '${s.substring(0, 220)}...' : s;
+}
+
+/// Shown on Home when the signed-in feed failed but music still loaded.
+Widget spAccountBanner(BuildContext context) => ValueListenableBuilder<String?>(
+      valueListenable: YouTubeMusic.homeAuthError,
+      builder: (context, err, _) {
+        if (err == null) return const SizedBox.shrink();
+        final cs = context.cs;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+            decoration: BoxDecoration(color: cs.errorContainer, borderRadius: BorderRadius.circular(14)),
+            child: Row(children: [
+              Icon(Icons.account_circle_outlined, color: cs.onErrorContainer),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text("Couldn't load your account", style: xpT(14, w: FontWeight.w700, c: cs.onErrorContainer)),
+                  Text(xpErrorText(err), maxLines: 3, overflow: TextOverflow.ellipsis,
+                      style: xpT(12.5, c: cs.onErrorContainer.withOpacity(0.85))),
+                ]),
+              ),
+              TextButton(
+                onPressed: () => showYtAccountSheet(context),
+                child: Text('Fix', style: xpT(14, w: FontWeight.w700, c: cs.onErrorContainer)),
+              ),
+            ]),
+          ),
+        );
+      },
+    );
