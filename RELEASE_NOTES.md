@@ -1,3 +1,13 @@
+# bitLMP 3.9.1
+
+- Fixed Home saying "Couldn't load your feed" and your YouTube Music playlists and Liked Songs not showing
+- The app now reads YouTube Music's current web version instead of an old built-in one, and keeps your sign-in fresh in the background like a browser tab does
+- Sign-in requests now use the same signatures the website sends
+- If your account still can't load, Home shows music anyway plus a banner with the real reason and a Fix button
+- "Couldn't load your feed" now shows what went wrong
+
+If you enjoy the app, consider supporting development. <3
+
 # bitLMP 3.9.0
 
 ## New look: Stream
